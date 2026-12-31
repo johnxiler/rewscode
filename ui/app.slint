@@ -1,12 +1,12 @@
-import { Button, HorizontalBox, TextEdit, VerticalBox } from "std-widgets.slint";
+import { Button, LineEdit, ListView, ScrollView, TextEdit } from "std-widgets.slint";
 
 export struct WorkspaceEntry {
     name: string,
     path: string,
     kind: string,
-depth: int,
-has-children: bool,
-expanded: bool,
+    depth: int,
+    has-children: bool,
+    expanded: bool,
 }
 
 export struct EditorTab {
@@ -54,429 +54,600 @@ component FileIcon inherits Rectangle {
     }
 }
 
+export struct SearchHit {
+    label: string,
+    path: string,
+    offset: int,
+    preview: string,
+}
+
+export struct ChatMessage {
+    from-user: bool,
+    text: string,
+    note: string,
+}
+
+// A flat, keyboard- and screen-reader-reachable button for bars and lists.
+component Tap inherits Rectangle {
+    in property <string> label;
+    in property <string> text;
+    in property <bool> selected;
+    in property <length> font-size: 12px;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: label != "" ? label : text;
+    accessible-action-default => { clicked(); }
+    forward-focus: focus;
+    background: selected ? #0c4854 : area.has-hover ? #0b3c47 : transparent;
+    border-width: focus.has-focus ? 1px : 0px;
+    border-color: #43b9c9;
+
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    Text {
+        width: parent.width - 6px;
+        text: root.text;
+        color: root.selected ? #e4f2f5 : #a9c8d0;
+        font-size: root.font-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// Read-only lines for the Output and Problems tabs.
+component LineList inherits ListView {
+    in property <[string]> lines;
+    in property <string> empty;
+    for line in lines.length > 0 ? lines : [empty]: Text {
+        text: "  " + line;
+        height: 20px;
+        color: #a9c8d0;
+        font-size: 12px;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+}
+
 export component MainWindow inherits Window {
     title: "Rewscode";
-    width: 1460px;
-    height: 800px;
+    preferred-width: 1280px;
+    preferred-height: 760px;
+    min-width: 900px;
+    min-height: 560px;
     background: #002b34;
 
-    in-out property <string> transcript: "";
-    in-out property <string> prompt: "";
-    in-out property <string> editor-text: "";
-    in property <string> response: "";
+    in-out property <string> prompt;
+    in-out property <string> editor-text;
+    in property <int> editor-cursor;
+    in property <[int]> editor-epoch: [0];
     in property <string> status: "Ready";
-    in property <bool> busy: false;
-    in property <string> active-file: "";
-    in property <[WorkspaceEntry]> entries: [];
-    in property <[EditorTab]> open-tabs: [];
-    in-out property <string> active-panel: "TERMINAL";
+    in property <bool> busy;
+    in property <string> active-file;
+    in property <[WorkspaceEntry]> entries;
+    in property <[EditorTab]> open-tabs;
+    in property <[SearchHit]> hits;
+    in property <[ChatMessage]> messages;
+    in property <[string]> output;
+    in property <[string]> problems;
+    in property <int> problem-count;
+    in property <string> confirm-text;
+    in property <string> confirm-yes;
+    in property <string> confirm-no;
+    in-out property <string> active-panel: "OUTPUT";
+    in-out property <string> side-view: "explorer";
+    in-out property <bool> show-panel: true;
+    in-out property <bool> show-chat: true;
 
     callback send-message(string);
     callback cancel-message();
+    callback new-chat();
+    callback reply(string, string, bool);
     callback open-entry(string);
+    callback open-hit(string, int);
+    callback search(string);
+    callback refresh();
     callback toggle-directory(string);
-    callback activate-tab(string);
     callback close-tab(string);
-    callback editor-changed(string, string);
-    callback save-file(string, string);
+    callback editor-changed(string);
+    callback save-file();
+    callback confirm(int);
+    callback quit();
 
-    VerticalBox {
-        spacing: 0px;
+    function toggle-view(view: string) {
+        root.side-view = root.side-view == view ? "" : view;
+    }
 
-        Rectangle {
-            height: 36px;
-            background: #082a32;
-            HorizontalBox {
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 16px;
+    MenuBar {
+        Menu {
+            title: "File";
+            MenuItem {
+                title: "Save";
+                shortcut: @keys(Control + S);
+                enabled: root.active-file != "" && root.confirm-text == "";
+                activated => { root.save-file(); }
+            }
+            MenuItem {
+                title: "Close tab";
+                shortcut: @keys(Control + W);
+                enabled: root.active-file != "" && root.confirm-text == "";
+                activated => { root.close-tab(""); }
+            }
+            MenuItem {
+                title: "Quit";
+                shortcut: @keys(Control + Q);
+                activated => { root.quit(); }
+            }
+        }
+        Menu {
+            title: "View";
+            MenuItem {
+                title: "Explorer";
+                shortcut: @keys(Control + B);
+                activated => { root.toggle-view("explorer"); }
+            }
+            MenuItem {
+                title: "Search";
+                shortcut: @keys(Control + Shift + F);
+                activated => { root.side-view = "search"; }
+            }
+            MenuItem {
+                title: "Bottom panel";
+                shortcut: @keys(Control + J);
+                activated => { root.show-panel = !root.show-panel; }
+            }
+            MenuItem {
+                title: "Chat";
+                activated => { root.show-chat = !root.show-chat; }
+            }
+        }
+        Menu {
+            title: "Help";
+            MenuItem {
+                title: "Shortcuts";
+                activated => { root.side-view = "help"; }
+            }
+        }
+    }
+
+    VerticalLayout {
+        // Unsaved-work questions; editing and tab actions wait for the answer.
+        if root.confirm-text != "": Rectangle {
+            height: 44px;
+            background: #5a4310;
+            HorizontalLayout {
+                padding: 6px;
+                padding-left: 14px;
+                spacing: 8px;
                 Text {
-                    text: "R";
-                    color: #43b9c9;
-                    font-size: 17px;
-                    font-weight: 700;
+                    text: root.confirm-text;
+                    color: white;
                     vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
                 }
-                Text { text: "File"; color: #c4dce2; vertical-alignment: center; }
-                Text { text: "Edit"; color: #c4dce2; vertical-alignment: center; }
-                Text { text: "Selection"; color: #c4dce2; vertical-alignment: center; }
-                Text { text: "View"; color: #c4dce2; vertical-alignment: center; }
-                Text { text: "Go"; color: #c4dce2; vertical-alignment: center; }
-                Text { text: "Run"; color: #c4dce2; vertical-alignment: center; }
-                Text { text: "Terminal"; color: #c4dce2; vertical-alignment: center; }
-                Text { text: "Help"; color: #c4dce2; vertical-alignment: center; }
-                Rectangle { }
-                Text {
-                    text: "rewscode";
-                    color: #a9c8d0;
-                    vertical-alignment: center;
-                }
-                Rectangle { }
-                Text { text: "—   □   ×"; color: #a9c8d0; vertical-alignment: center; }
+                Button { text: root.confirm-yes; primary: true; clicked => { root.confirm(0); } }
+                Button { text: root.confirm-no; clicked => { root.confirm(1); } }
+                Button { text: "Cancel"; clicked => { root.confirm(2); } }
             }
         }
 
-        HorizontalBox {
-            spacing: 0px;
-
+        HorizontalLayout {
+            // Activity bar
             Rectangle {
-                width: 46px;
+                width: 52px;
                 background: #062831;
-                VerticalBox {
-                    spacing: 8px;
-                    Rectangle {
-                        height: 42px;
-                        background: #0c4854;
-                        Text {
-                            text: "E";
-                            color: #e4f2f5;
-                            font-size: 15px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 4px;
+                    Tap {
+                        height: 44px;
+                        text: "Files";
+                        selected: root.side-view == "explorer";
+                        clicked => { root.toggle-view("explorer"); }
                     }
-                    Text {
-                        text: "S";
-                        color: #7197a0;
-                        font-size: 15px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        height: 42px;
+                    Tap {
+                        height: 44px;
+                        text: "Find";
+                        label: "Search";
+                        selected: root.side-view == "search";
+                        clicked => { root.toggle-view("search"); }
                     }
-                    Text {
-                        text: "G";
-                        color: #7197a0;
-                        font-size: 15px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        height: 42px;
-                    }
-                    Rectangle { }
-                    Text {
-                        text: "?";
-                        color: #7197a0;
-                        font-size: 15px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        height: 42px;
+                    Tap {
+                        height: 44px;
+                        text: "Help";
+                        selected: root.side-view == "help";
+                        clicked => { root.toggle-view("help"); }
                     }
                 }
             }
 
-            Rectangle {
-                width: 270px;
+            if root.side-view != "": Rectangle {
+                width: 260px;
                 background: #07313a;
-                VerticalBox {
-                    padding-top: 16px;
-                    spacing: 8px;
-                    HorizontalBox {
-                        padding-left: 16px;
-                        padding-right: 16px;
+                VerticalLayout {
+                    HorizontalLayout {
+                        height: 34px;
+                        padding-left: 12px;
+                        padding-right: 6px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
                         Text {
-                            text: "EXPLORER";
+                            text: root.side-view == "explorer" ? "EXPLORER"
+                                : root.side-view == "search" ? "SEARCH" : "HELP";
                             color: #9cbdc5;
                             font-size: 12px;
                             font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
                         }
-                        Rectangle { }
-                        Text { text: "..."; color: #9cbdc5; }
+                        if root.side-view == "explorer": Tap {
+                            width: 64px;
+                            text: "Refresh";
+                            clicked => { root.refresh(); }
+                        }
                     }
-                    Rectangle { height: 1px; background: #164650; }
-                    for entry in root.entries: Rectangle {
-                        height: 24px;
-                        background: entry.path == root.active-file ? #104854 : transparent;
-                        HorizontalBox {
-                            padding-left: 6px + entry.depth * 14px;
-                            spacing: 5px;
-                            Text {
-                                text: entry.kind == "directory" && entry.has-children
-                                    ? (entry.expanded ? "▾" : "▸") : "";
-                                width: 12px;
-                                color: #9cbdc5;
-                                font-size: 12px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
+
+                    if root.side-view == "explorer": ListView {
+                        for entry in root.entries: Rectangle {
+                            height: 24px;
+                            background: entry.path == root.active-file && entry.path != "" ? #104854
+                                : row.has-hover ? #0b3c47 : transparent;
+                            accessible-role: button;
+                            accessible-label: entry.name;
+                            HorizontalLayout {
+                                padding-left: 6px + entry.depth * 14px;
+                                spacing: 5px;
+                                Text {
+                                    text: entry.has-children ? (entry.expanded ? "▾" : "▸") : "";
+                                    width: 12px;
+                                    color: #9cbdc5;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    FileIcon { kind: entry.kind; }
+                                }
+                                Text {
+                                    text: entry.name;
+                                    color: #c1d9df;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
                             }
-                            FileIcon { kind: entry.kind; }
-                            Text {
-                                text: entry.name;
-                                color: #c1d9df;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                        }
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                if (entry.kind == "directory") {
-                                    if (entry.has-children) {
+                            row := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    if (entry.kind != "directory") {
+                                        root.open-entry(entry.path);
+                                    } else if (entry.has-children) {
                                         root.toggle-directory(entry.path);
                                     }
-                                } else {
-                                    root.open-entry(entry.path);
                                 }
                             }
                         }
                     }
-                    Rectangle { }
-                    Rectangle { height: 1px; background: #164650; }
-                    Text { text: ">  Outline"; color: #9cbdc5; font-size: 13px; }
-                    Text { text: ">  Timeline"; color: #9cbdc5; font-size: 13px; }
-                    Text { text: ">  Rust Dependencies"; color: #9cbdc5; font-size: 13px; }
+
+                    if root.side-view == "search": VerticalLayout {
+                        padding: 6px;
+                        spacing: 6px;
+                        LineEdit {
+                            placeholder-text: "Search, then press Enter";
+                            accepted(text) => { root.search(text); }
+                            init => { self.focus(); }
+                        }
+                        ListView {
+                            for hit in root.hits: Rectangle {
+                                height: 40px;
+                                background: found.has-hover ? #0b3c47 : transparent;
+                                accessible-role: button;
+                                accessible-label: hit.label;
+                                VerticalLayout {
+                                    padding: 4px;
+                                    Text { text: hit.label; color: #d6e8ec; font-size: 12px; overflow: elide; }
+                                    Text { text: hit.preview; color: #89aab2; font-size: 11px; overflow: elide; }
+                                }
+                                found := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-hit(hit.path, hit.offset); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.side-view == "help": VerticalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+                        alignment: start;
+                        for line in [
+                            "Ctrl+S   Save",
+                            "Ctrl+W   Close tab",
+                            "Ctrl+Q   Quit",
+                            "Ctrl+B   Explorer",
+                            "Ctrl+Shift+F   Search",
+                            "Ctrl+J   Bottom panel",
+                            "Enter   Send message",
+                            "Shift+Enter   New line",
+                        ]: Text { text: line; color: #c1d9df; font-size: 12px; }
+                        Text {
+                            text: "The folder you start Rewscode in is the workspace.";
+                            color: #89aab2;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
                 }
             }
 
-            VerticalBox {
+            // Editor column
+            VerticalLayout {
+                horizontal-stretch: 1;
                 Rectangle {
                     height: 34px;
                     background: #07313a;
-                    HorizontalBox {
-                        spacing: 1px;
-                        for tab in root.open-tabs: Rectangle {
-                            width: 174px;
-                            height: 34px;
-                            background: tab.path == root.active-file ? #002b34 : #082a32;
-                            HorizontalBox {
-                                Rectangle {
-                                    HorizontalBox {
+                    HorizontalLayout {
+                        Flickable {
+                            horizontal-stretch: 1;
+                            content-width: max(self.width, root.open-tabs.length * 175px);
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 1px;
+                                for tab in root.open-tabs: Rectangle {
+                                    width: 174px;
+                                    background: tab.path == root.active-file ? #002b34 : #082a32;
+                                    HorizontalLayout {
                                         padding-left: 8px;
-                                        spacing: 6px;
-                                        FileIcon { kind: tab.kind; }
-                                        Text {
-                                            text: tab.label + (tab.dirty ? " *" : "");
-                                            color: #d6e8ec;
-                                            font-size: 12px;
-                                            vertical-alignment: center;
-                                            overflow: elide;
+                                        spacing: 2px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            FileIcon { kind: tab.kind; }
                                         }
-                                    }
-                                    TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.activate-tab(tab.path); }
-                                    }
-                                }
-                                Rectangle {
-                                    width: 24px;
-                                    Text {
-                                        text: "×";
-                                        color: #9fc2cb;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                    TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.close-tab(tab.path); }
+                                        Tap {
+                                            horizontal-stretch: 1;
+                                            text: tab.label + (tab.dirty ? " •" : "");
+                                            label: tab.path + (tab.dirty ? ", unsaved" : "");
+                                            clicked => {
+                                                if (root.confirm-text == "") { root.open-entry(tab.path); }
+                                            }
+                                        }
+                                        Tap {
+                                            width: 26px;
+                                            text: "×";
+                                            label: "Close " + tab.path;
+                                            font-size: 14px;
+                                            clicked => {
+                                                if (root.confirm-text == "") { root.close-tab(tab.path); }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                        Rectangle { }
                         if root.active-file != "": Button {
                             text: "Save";
-                            clicked => { root.save-file(root.active-file, root.editor-text); }
+                            enabled: root.confirm-text == "";
+                            clicked => { root.save-file(); }
                         }
                     }
                 }
 
-                Rectangle {
-                    background: #002b34;
-                    VerticalBox {
-                        spacing: 0px;
-                        if root.active-file == "": Text {
-                            text: "Open a file from the Explorer to start editing.";
-                            color: #9fc2cb;
+                VerticalLayout {
+                    vertical-stretch: 1;
+                    if root.active-file == "": Text {
+                        text: "Open a file from the Explorer to start editing.";
+                        color: #9fc2cb;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    if root.active-file != "": VerticalLayout {
+                        for epoch in root.editor-epoch: TextEdit {
+                            text: root.editor-text;
+                            read-only: root.confirm-text != "";
+                            font-size: 13px;
+                            wrap: no-wrap;
+                            edited(text) => { root.editor-changed(text); }
+                            init => {
+                                self.focus();
+                                self.set-selection-offsets(root.editor-cursor, root.editor-cursor);
+                            }
+                        }
+                    }
+                }
+
+                if root.show-panel: Rectangle {
+                    height: 190px;
+                    background: #00262f;
+                    VerticalLayout {
+                        Rectangle { height: 1px; background: #17515c; }
+                        HorizontalLayout {
+                            height: 32px;
+                            padding-left: 6px;
+                            for panel in ["PROBLEMS", "OUTPUT", "DEBUG CONSOLE", "TERMINAL", "PORTS"]: Tap {
+                                min-width: 40px;
+                                max-width: panel == "DEBUG CONSOLE" ? 114px : 88px;
+                                horizontal-stretch: 1;
+                                label: panel;
+                                text: panel == "PROBLEMS" && root.problem-count > 0
+                                    ? panel + " " + root.problem-count : panel;
+                                selected: root.active-panel == panel;
+                                font-size: 11px;
+                                clicked => { root.active-panel = panel; }
+                            }
+                            Rectangle { min-width: 0px; horizontal-stretch: 0.001; }
+                        }
+                        if root.active-panel == "OUTPUT": LineList {
+                            lines: root.output;
+                            empty: "No output yet.";
+                            changed content-height => {
+                                self.content-y = min(0px, self.visible-height - self.content-height);
+                            }
+                        }
+                        if root.active-panel == "PROBLEMS": LineList {
+                            lines: root.problems;
+                            empty: "No problems reported.";
+                        }
+                        if root.active-panel != "OUTPUT" && root.active-panel != "PROBLEMS": Text {
+                            text: root.active-panel == "TERMINAL" ? "Integrated command execution is not available yet."
+                                : root.active-panel == "DEBUG CONSOLE" ? "Debugging is not available yet."
+                                : "Port forwarding is not available yet.";
+                            color: #89aab2;
+                            font-size: 12px;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
-                        if root.active-file != "": TextEdit {
-                            text <=> root.editor-text;
-                            font-size: 13px;
-                            wrap: no-wrap;
-                            edited(text) => {
-                                root.editor-changed(root.active-file, text);
-                            }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    height: 230px;
-                    background: #052b34;
-                    VerticalBox {
-                        spacing: 0px;
-                        Rectangle { height: 1px; background: #17515c; }
-                        Rectangle {
-                            height: 34px;
-                            background: #07313a;
-                            HorizontalBox {
-                                padding-left: 14px;
-                                spacing: 20px;
-                                for panel in ["PROBLEMS", "OUTPUT", "DEBUG CONSOLE", "TERMINAL", "PORTS"]: Rectangle {
-                                    width: panel == "DEBUG CONSOLE" ? 118px : 82px;
-                                    height: 34px;
-                                    background: root.active-panel == panel ? #002b34 : #07313a;
-                                    Text {
-                                        text: panel;
-                                        color: root.active-panel == panel ? #e1f1f3 : #9cbdc5;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                        horizontal-alignment: center;
-                                    }
-                                    TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.active-panel = panel; }
-                                    }
-                                }
-                                Rectangle { }
-                            }
-                        }
-                        Rectangle {
-                            background: #00262f;
-                            VerticalBox {
-                                padding: 14px;
-                                spacing: 8px;
-                                Text {
-                                    text: root.active-panel == "TERMINAL" ? "Integrated command execution is not available yet."
-                                        : root.active-panel == "PROBLEMS" ? "No problems reported."
-                                        : root.active-panel == "OUTPUT" ? "No output yet."
-                                        : root.active-panel == "DEBUG CONSOLE" ? "Debug console is not active."
-                                        : "No forwarded ports.";
-                                    color: #89aab2;
-                                    font-size: 12px;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    height: 24px;
-                    background: #0a5664;
-                    HorizontalBox {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        Text {
-                            text: root.status;
-                            color: #e2f2f4;
-                            font-size: 11px;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        Rectangle { }
-                        Text { text: "Rust + Slint"; color: #d1e8ec; font-size: 11px; vertical-alignment: center; }
                     }
                 }
             }
 
-            Rectangle {
-                width: 340px;
+            if root.show-chat: Rectangle {
+                width: 310px;
                 background: #062d36;
-                VerticalBox {
-                    spacing: 0px;
+                VerticalLayout {
                     Rectangle {
-                        height: 38px;
+                        height: 34px;
                         background: #07313a;
-                        HorizontalBox {
-                            padding-left: 14px;
-                            padding-right: 12px;
-                            spacing: 8px;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 6px;
+                            padding-top: 4px;
+                            padding-bottom: 4px;
                             Text {
                                 text: "REWSCODE CHAT";
                                 color: #d5e9ed;
                                 font-size: 12px;
                                 font-weight: 600;
                                 vertical-alignment: center;
+                                horizontal-stretch: 1;
                             }
-                            Rectangle { }
-                            Text { text: "+"; color: #a8c9d0; vertical-alignment: center; }
-                            Text { text: "..."; color: #a8c9d0; vertical-alignment: center; }
-                        }
-                    }
-                    Rectangle {
-                        background: #052832;
-                        VerticalBox {
-                            padding: 14px;
-                            spacing: 10px;
-                            Text {
-                                text: "Ask Rewscode about your code.";
-                                color: #d2e6ea;
-                                font-size: 14px;
-                            }
-                            Text {
-                                text: "This prototype uses an offline test provider.";
-                                color: #8eafb7;
-                                font-size: 12px;
-                            }
-                            Rectangle { height: 1px; background: #15434d; }
-                            TextEdit {
-                                text: root.transcript + (root.busy ? root.response : "");
-                                read-only: true;
-                                wrap: word-wrap;
-                                font-size: 13px;
-                            }
-                            if root.transcript == "" && !root.busy: Text {
-                                text: "Send a message to start a conversation.";
-                                color: #86a9b2;
-                                font-size: 12px;
-                                wrap: word-wrap;
+                            Tap {
+                                width: 74px;
+                                text: "+ New";
+                                label: "New chat";
+                                clicked => { root.new-chat(); }
                             }
                         }
                     }
-                    Rectangle {
-                        height: 142px;
-                        background: #07333d;
-                        VerticalBox {
+                    ScrollView {
+                        vertical-stretch: 1;
+                        changed content-height => {
+                            self.content-y = min(0px, self.visible-height - self.content-height);
+                        }
+                        VerticalLayout {
                             padding: 10px;
                             spacing: 8px;
-                            Rectangle {
-                                background: #052832;
-                                border-width: 1px;
-                                border-color: #17505c;
-                                VerticalBox {
-                                    padding: 6px;
-                                    TextEdit {
-                                        text <=> root.prompt;
-                                        placeholder-text: "Message Rewscode...";
-                                        font-size: 13px;
-                                        enabled: !root.busy;
-                                    }
-                                }
+                            alignment: start;
+                            if root.messages.length == 0: Text {
+                                text: "Send a message to start a conversation.\n\nThis build uses an offline test provider: it always gives the same reply and does not read your code.";
+                                color: #8eafb7;
+                                font-size: 12px;
+                                wrap: word-wrap;
                             }
-                            HorizontalBox {
-                                spacing: 6px;
-                                Text {
-                                    text: "Offline test provider";
-                                    color: #8eafb7;
-                                    font-size: 11px;
-                                    vertical-alignment: center;
-                                }
-                                Rectangle { }
-                                if root.busy: Button {
-                                    text: "Cancel";
-                                    clicked => { root.cancel-message(); }
-                                }
-                                if !root.busy: Button {
-                                    text: "Send";
-                                    primary: true;
-                                    clicked => {
-                                        root.send-message(root.prompt);
+                            for message in root.messages: Rectangle {
+                                background: message.from-user ? #0b3f4a : #07333d;
+                                border-radius: 6px;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 4px;
+                                    Text {
+                                        text: message.from-user ? "You" : "Assistant";
+                                        color: #43b9c9;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                    }
+                                    TextInput {
+                                        text: message.text;
+                                        read-only: true;
+                                        single-line: false;
+                                        wrap: word-wrap;
+                                        color: #e0eff2;
+                                        font-size: 13px;
+                                    }
+                                    if message.note != "": Text {
+                                        text: message.note;
+                                        color: #e8b84c;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
                                     }
                                 }
                             }
                         }
                     }
-                    Rectangle {
-                        height: 24px;
-                        background: #062d36;
-                        HorizontalBox {
-                            padding-left: 12px;
-                            spacing: 8px;
-                            Text { text: "Interactive"; color: #a8c9d0; font-size: 11px; vertical-alignment: center; }
-                            Text { text: "Manual permissions"; color: #8eafb7; font-size: 11px; vertical-alignment: center; }
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        FocusScope {
+                            height: 74px;
+                            capture-key-pressed(event) => {
+                                if (event.text == Key.Return && !event.modifiers.shift) {
+                                    root.send-message(root.prompt);
+                                    return accept;
+                                }
+                                reject
+                            }
+                            TextEdit {
+                                width: 100%;
+                                height: 100%;
+                                text <=> root.prompt;
+                                placeholder-text: "Message Rewscode...";
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 6px;
+                            Text {
+                                text: root.busy ? "Generating..." : "Offline test provider";
+                                color: #8eafb7;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            if root.busy: Button { text: "Cancel"; clicked => { root.cancel-message(); } }
+                            if !root.busy: Button {
+                                text: "Send";
+                                primary: true;
+                                enabled: root.prompt != "";
+                                clicked => { root.send-message(root.prompt); }
+                            }
                         }
                     }
                 }
+            }
+        }
+
+        Rectangle {
+            height: 24px;
+            background: #0a5664;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: root.status;
+                    color: #e2f2f4;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Text { text: "Rust + Slint"; color: #d1e8ec; font-size: 11px; vertical-alignment: center; }
             }
         }
     }

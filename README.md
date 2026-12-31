@@ -4,10 +4,12 @@ A lightweight desktop development environment built entirely with Rust and Slint
 designed around a focused coding workspace with an integrated assistant.
 
 > **Project status:** Rust/Slint desktop foundation. Rewscode is a single Rust desktop application.
-> The current UI uses a deterministic local test provider. It can browse the launch directory as an
-> expandable folder tree, open text files with file-type icons, edit and save them, switch between
-> open editor tabs, and use the lower panel tabs. Real AI providers and other full IDE features are
-> not yet implemented.
+> It browses the launch directory, edits text files in tabs, warns before unsaved or outside changes
+> are lost, searches file names and contents, and chats with a deterministic local test provider.
+> Real AI providers, a terminal and other full IDE features are not yet implemented.
+
+Shortcuts: `Ctrl+S` save, `Ctrl+W` close tab, `Ctrl+Q` quit, `Ctrl+B` explorer, `Ctrl+Shift+F`
+search, `Ctrl+J` bottom panel, `Enter` send, `Shift+Enter` new line.
 
 ## Quick start
 
@@ -38,7 +40,7 @@ Documentation: [Build](docs/BUILD.md) · [Architecture](docs/ARCHITECTURE.md) ·
 
 ## Planned capabilities
 
-- Workspace selection, search and settings.
+- Workspace selection and settings.
 - Multiple conversations and persistent local history.
 - Streaming AI responses, cancellation, provider selection, and visible provider errors.
 - CPU-first local model inference and user-controlled GGUF model management.
@@ -62,9 +64,10 @@ scripts/   Rust toolchain checks
 - [x] Rust chat provider contract with streaming, cancellation and errors.
 - [x] Slint desktop shell and Rust callback wiring.
 - [x] Workspace explorer with file-type icons, editable multi-file tabs, and interactive lower-panel tabs.
-- [x] Windows debug build and backend tests.
+- [x] Unsaved-change protection and workspace search.
+- [x] Windows debug build and backend tests (earlier version).
 - [ ] Interactive desktop test on Windows.
-- [ ] Workspace picker, search and settings.
+- [ ] Workspace picker and settings.
 - [ ] Local inference and optional cloud providers.
 - [ ] Security, performance and release validation.
 

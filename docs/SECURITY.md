@@ -1,14 +1,15 @@
 # Security
 
 Early development. **Do not use this with sensitive data.** The current app contains a local test
-provider only; real model inference, file access, and cloud integrations are not implemented.
+provider only; real model inference and cloud integrations are not implemented. It reads and writes
+files in the folder it is started in.
 
 ## Current attack surface
 
 | Item | Status |
 |---|---|
 | Network access at runtime | None in application code. Cargo uses the network during dependency resolution/build. |
-| Filesystem | The app does not read or write workspace files. |
+| Filesystem | Reads and searches files under the launch directory; writes only on an explicit save. Paths resolving outside it are refused. |
 | Shell commands | None are launched by the app. |
 | Secrets | None are stored or read. |
 | Chat provider | Fixed local test output; `fail` produces a controlled error. |

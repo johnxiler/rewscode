@@ -1,667 +1,463 @@
 mod chat;
+mod workspace;
 
 slint::include_modules!();
 
 use chat::{CancellationToken, ChatError, TestProvider};
-use slint::{ModelRc, SharedString, VecModel};
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use slint::{CloseRequestResponse, Model, ModelRc, SharedString, VecModel};
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::rc::Rc;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::Duration;
+use workspace::{Saved, Workspace, file_kind};
 
-struct Workspace {
-    root: PathBuf,
-    open_files: Vec<String>,
-    buffers: HashMap<String, String>,
-    dirty_files: HashSet<String>,
-    expanded_dirs: HashSet<String>,
+/// The question currently shown in the confirmation bar.
+#[derive(Clone, Copy)]
+enum Pending {
+    Close(usize),
+    Overwrite(usize),
+    Quit,
 }
 
-fn file_kind(path: &str) -> &'static str {
-    let name = Path::new(path)
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    match name.as_str() {
-        "cargo.toml" => "toml",
-        "cargo.lock" => "lock",
-        _ => match Path::new(&name)
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .as_ref()
-        {
-            "rs" => "rust",
-            "slint" => "slint",
-            "md" | "markdown" => "markdown",
-            "toml" => "toml",
-            "json" | "jsonc" => "json",
-            "ps1" | "psm1" => "powershell",
-            "sh" | "bash" => "shell",
-            "lock" => "lock",
-            _ => "file",
-        },
-    }
+struct App {
+    workspace: RefCell<Workspace>,
+    pending: Cell<Option<Pending>>,
+    messages: Rc<VecModel<ChatMessage>>,
+    log: Rc<VecModel<SharedString>>,
+    problems: Rc<VecModel<SharedString>>,
 }
 
-fn refresh_editor_tabs(window: &MainWindow, workspace: &Workspace) {
-    let tabs: Vec<EditorTab> = workspace
-        .open_files
-        .iter()
-        .map(|path| EditorTab {
-            path: path.clone().into(),
-            label: Path::new(path)
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-                .into(),
-            kind: file_kind(path).into(),
-            dirty: workspace.dirty_files.contains(path),
-        })
-        .collect();
-    window.set_open_tabs(ModelRc::new(VecModel::from(tabs)));
-}
-
-fn directory_has_entries(path: &Path) -> Result<bool, String> {
-    let mut entries = fs::read_dir(path)
-        .map_err(|error| format!("Could not inspect folder {}: {error}", path.display()))?;
-    match entries.next() {
-        Some(Ok(_)) => Ok(true),
-        Some(Err(error)) => Err(format!(
-            "Could not inspect folder {}: {error}",
-            path.display()
-        )),
-        None => Ok(false),
-    }
-}
-
-fn collect_directory_entries(
-    root: &Path,
-    directory: &Path,
-    depth: i32,
-    expanded_dirs: &HashSet<String>,
-    output: &mut Vec<WorkspaceEntry>,
-) -> Result<(), String> {
-    let mut directories = Vec::new();
-    let mut files = Vec::new();
-    for entry in fs::read_dir(directory)
-        .map_err(|error| format!("Could not list folder {}: {error}", directory.display()))?
-    {
-        let entry = entry.map_err(|error| {
-            format!(
-                "Could not read an entry in {}: {error}",
-                directory.display()
-            )
-        })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        let relative_path = path
-            .strip_prefix(root)
-            .map_err(|error| format!("Could not resolve workspace path for {name}: {error}"))?
-            .to_string_lossy()
-            .into_owned();
-        let is_directory = entry
-            .file_type()
-            .map_err(|error| format!("Could not inspect {name}: {error}"))?
-            .is_dir();
-        if is_directory {
-            let has_children = directory_has_entries(&path)?;
-            directories.push((
-                WorkspaceEntry {
-                    name: name.into(),
-                    path: relative_path.clone().into(),
-                    kind: "directory".into(),
-                    depth,
-                    has_children,
-                    expanded: expanded_dirs.contains(&relative_path),
-                },
-                path,
-                relative_path,
-                has_children,
-            ));
-        } else {
-            files.push(WorkspaceEntry {
-                name: name.clone().into(),
-                path: relative_path.into(),
-                kind: file_kind(&name).into(),
-                depth,
-                has_children: false,
-                expanded: false,
-            });
+impl App {
+    fn info(&self, window: &MainWindow, message: &str) {
+        window.set_status(message.into());
+        self.log.push(message.into());
+        if self.log.row_count() > 500 {
+            self.log.remove(0);
         }
     }
-    directories.sort_by_key(|(entry, _, _, _)| entry.name.to_lowercase());
-    files.sort_by_key(|entry| entry.name.to_lowercase());
-    for (entry, path, relative_path, has_children) in directories {
-        output.push(entry);
-        if has_children && expanded_dirs.contains(&relative_path) {
-            collect_directory_entries(root, &path, depth + 1, expanded_dirs, output)?;
+
+    fn error(&self, window: &MainWindow, message: &str) {
+        self.info(window, message);
+        self.problems.push(message.into());
+        if self.problems.row_count() > 200 {
+            self.problems.remove(0);
         }
+        window.set_problem_count(self.problems.row_count() as i32);
     }
-    output.extend(files);
-    Ok(())
-}
 
-fn workspace_entries(
-    root: &Path,
-    expanded_dirs: &HashSet<String>,
-) -> Result<Vec<WorkspaceEntry>, String> {
-    let root_name = root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Workspace".to_string());
-    let root_has_children = directory_has_entries(root)?;
-    let mut entries = vec![WorkspaceEntry {
-        name: root_name.into(),
-        path: SharedString::default(),
-        kind: "directory".into(),
-        depth: 0,
-        has_children: root_has_children,
-        expanded: expanded_dirs.contains(""),
-    }];
-    if root_has_children && expanded_dirs.contains("") {
-        collect_directory_entries(root, root, 1, expanded_dirs, &mut entries)?;
+    fn refresh_tree(&self, window: &MainWindow) {
+        let entries: Vec<WorkspaceEntry> = self
+            .workspace
+            .borrow()
+            .tree()
+            .into_iter()
+            .map(|node| WorkspaceEntry {
+                name: node.name.into(),
+                path: node.path.into(),
+                kind: node.kind.into(),
+                depth: node.depth,
+                has_children: node.has_children,
+                expanded: node.expanded,
+            })
+            .collect();
+        window.set_entries(ModelRc::new(VecModel::from(entries)));
     }
-    Ok(entries)
-}
 
-fn refresh_entries(window: &MainWindow, workspace: &Workspace) -> Result<(), String> {
-    let entries = workspace_entries(&workspace.root, &workspace.expanded_dirs)?;
-    window.set_entries(ModelRc::new(VecModel::from(entries)));
-    Ok(())
-}
-
-fn is_within_workspace(root: &Path, path: &Path) -> bool {
-    path.starts_with(root)
-}
-
-fn main() -> Result<(), slint::PlatformError> {
-    let window = MainWindow::new()?;
-    let root = std::env::current_dir()
-        .and_then(fs::canonicalize)
-        .map_err(|error| {
-            eprintln!("Could not determine workspace directory: {error}");
-            error.to_string()
-        })?;
-    let workspace = Arc::new(Mutex::new(Workspace {
-        expanded_dirs: HashSet::from([String::new()]),
-        root,
-        open_files: Vec::new(),
-        buffers: HashMap::new(),
-        dirty_files: HashSet::new(),
-    }));
-    match workspace.lock() {
-        Ok(workspace) => {
-            if let Err(error) = refresh_entries(&window, &workspace) {
-                eprintln!("{error}");
-                window.set_status(error.into());
-            }
-        }
-        Err(error) => {
-            eprintln!("Could not initialize workspace: {error}");
-            window.set_status("Workspace unavailable: internal state error".into());
-        }
+    fn refresh_tabs(&self, window: &MainWindow) {
+        let workspace = self.workspace.borrow();
+        let tabs: Vec<EditorTab> = workspace
+            .docs
+            .iter()
+            .map(|doc| EditorTab {
+                path: doc.path.as_str().into(),
+                label: Path::new(&doc.path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .as_ref()
+                    .into(),
+                kind: file_kind(&doc.path).into(),
+                dirty: doc.dirty(),
+            })
+            .collect();
+        window.set_open_tabs(ModelRc::new(VecModel::from(tabs)));
     }
-    let request_id = Arc::new(AtomicU64::new(0));
-    let active_cancel = Arc::new(Mutex::new(None::<CancellationToken>));
 
-    {
-        let window_weak = window.as_weak();
-        let workspace = Arc::clone(&workspace);
-        window.on_toggle_directory(move |path| {
-            let Some(window) = window_weak.upgrade() else {
-                return;
-            };
-            let mut workspace = match workspace.lock() {
-                Ok(workspace) => workspace,
-                Err(error) => {
-                    eprintln!("Could not expand workspace folder: {error}");
-                    window.set_status("Could not expand folder: internal state error".into());
-                    return;
-                }
-            };
-            let folder_path = workspace.root.join(path.as_str());
-            match fs::canonicalize(&folder_path) {
-                Ok(path) if is_within_workspace(&workspace.root, &path) && path.is_dir() => {}
-                Ok(_) => {
-                    window
-                        .set_status("Folder is outside the workspace or is not a directory".into());
-                    return;
-                }
-                Err(error) => {
-                    eprintln!(
-                        "Could not resolve folder {}: {error}",
-                        folder_path.display()
-                    );
-                    window.set_status(format!("Could not expand folder: {error}").into());
-                    return;
-                }
-            }
-            let path = path.to_string();
-            let is_expanded = if workspace.expanded_dirs.remove(&path) {
-                false
-            } else {
-                workspace.expanded_dirs.insert(path);
+    /// Loads the active buffer into a fresh editor, so undo never crosses files.
+    fn show_active(&self, window: &MainWindow, cursor: usize) {
+        let (path, text) = self
+            .workspace
+            .borrow()
+            .active_doc()
+            .map(|doc| (doc.path.clone(), doc.text.clone()))
+            .unwrap_or_default();
+        window.set_active_file(path.into());
+        window.set_editor_text(text.into());
+        window.set_editor_cursor(cursor as i32);
+        let epoch = window.get_editor_epoch().row_data(0).unwrap_or(0) + 1;
+        window.set_editor_epoch(ModelRc::new(VecModel::from(vec![epoch])));
+        self.refresh_tabs(window);
+    }
+
+    fn ask(&self, window: &MainWindow, pending: Pending) {
+        let workspace = self.workspace.borrow();
+        let name = |index: usize| {
+            workspace
+                .docs
+                .get(index)
+                .map_or("", |doc| doc.path.as_str())
+        };
+        let (question, yes, no) = match pending {
+            Pending::Close(index) => (
+                format!("{} has unsaved changes.", name(index)),
+                "Save",
+                "Discard",
+            ),
+            Pending::Overwrite(index) => (
+                format!("{} changed or was deleted on disk.", name(index)),
+                "Overwrite",
+                "Discard my edits",
+            ),
+            Pending::Quit => (
+                "You have unsaved files.".to_string(),
+                "Save all and quit",
+                "Quit without saving",
+            ),
+        };
+        self.pending.set(Some(pending));
+        window.set_confirm_yes(yes.into());
+        window.set_confirm_no(no.into());
+        window.set_confirm_text(question.into());
+    }
+
+    /// Returns true only if the file was written.
+    fn save(&self, window: &MainWindow, index: usize, overwrite: bool) -> bool {
+        let result = self.workspace.borrow_mut().save(index, overwrite);
+        self.refresh_tabs(window);
+        match result {
+            Ok(Saved::Written) => {
+                self.refresh_tree(window);
+                let path = self.workspace.borrow().docs[index].path.clone();
+                self.info(window, &format!("Saved {path}"));
                 true
-            };
-            match refresh_entries(&window, &workspace) {
-                Ok(()) => window.set_status(if is_expanded {
-                    "Folder expanded".into()
-                } else {
-                    "Folder collapsed".into()
-                }),
-                Err(error) => {
-                    eprintln!("{error}");
-                    window.set_status(error.into());
-                }
             }
-        });
-    }
-
-    {
-        let window_weak = window.as_weak();
-        let workspace = Arc::clone(&workspace);
-        window.on_open_entry(move |entry_path| {
-            let Some(window) = window_weak.upgrade() else {
-                return;
-            };
-            let mut workspace = match workspace.lock() {
-                Ok(workspace) => workspace,
-                Err(error) => {
-                    eprintln!("Could not open workspace entry: {error}");
-                    window.set_status("Could not open entry: internal state error".into());
-                    return;
-                }
-            };
-            let selected_path = workspace.root.join(entry_path.as_str());
-            let resolved_path = match fs::canonicalize(&selected_path) {
-                Ok(path) if is_within_workspace(&workspace.root, &path) => path,
-                Ok(_) => {
-                    window.set_status("Entry is outside the workspace".into());
-                    return;
-                }
-                Err(error) => {
-                    eprintln!("Could not open {}: {error}", selected_path.display());
-                    window.set_status(format!("Could not open entry: {error}").into());
-                    return;
-                }
-            };
-            if !resolved_path.is_file() {
-                window.set_status("Selected entry is not a file".into());
-                return;
-            }
-            let relative_path = match resolved_path.strip_prefix(&workspace.root) {
-                Ok(path) => path.to_string_lossy().into_owned(),
-                Err(error) => {
-                    eprintln!("Could not resolve workspace-relative file path: {error}");
-                    window.set_status("Could not open file outside the workspace".into());
-                    return;
-                }
-            };
-            let contents = match workspace.buffers.get(&relative_path) {
-                Some(contents) => contents.clone(),
-                None => match fs::read_to_string(&resolved_path) {
-                    Ok(contents) => contents,
-                    Err(error) => {
-                        eprintln!("Could not read {}: {error}", resolved_path.display());
-                        window.set_status(format!("Could not read file: {error}").into());
-                        return;
-                    }
-                },
-            };
-            workspace
-                .buffers
-                .insert(relative_path.clone(), contents.clone());
-            if !workspace.open_files.contains(&relative_path) {
-                workspace.open_files.push(relative_path.clone());
-            }
-            window.set_active_file(relative_path.into());
-            window.set_editor_text(contents.into());
-            refresh_editor_tabs(&window, &workspace);
-            window.set_status("File opened".into());
-        });
-    }
-
-    {
-        let window_weak = window.as_weak();
-        let workspace = Arc::clone(&workspace);
-        window.on_activate_tab(move |path| {
-            let Some(window) = window_weak.upgrade() else {
-                return;
-            };
-            let workspace = match workspace.lock() {
-                Ok(workspace) => workspace,
-                Err(error) => {
-                    eprintln!("Could not switch editor tab: {error}");
-                    window.set_status("Could not switch tab: internal state error".into());
-                    return;
-                }
-            };
-            if let Some(contents) = workspace.buffers.get(path.as_str()) {
-                window.set_active_file(path.clone());
-                window.set_editor_text(contents.clone().into());
-                window.set_status(format!("Editing {}", path).into());
-            } else {
-                window.set_status("Could not switch tab: file buffer not found".into());
-            }
-        });
-    }
-
-    {
-        let window_weak = window.as_weak();
-        let workspace = Arc::clone(&workspace);
-        window.on_editor_changed(move |path, contents| {
-            let Some(window) = window_weak.upgrade() else {
-                return;
-            };
-            let mut workspace = match workspace.lock() {
-                Ok(workspace) => workspace,
-                Err(error) => {
-                    eprintln!("Could not update editor buffer: {error}");
-                    window.set_status("Could not update editor: internal state error".into());
-                    return;
-                }
-            };
-            let path = path.to_string();
-            if !workspace.open_files.contains(&path) {
-                return;
-            }
-            workspace.buffers.insert(path.clone(), contents.to_string());
-            workspace.dirty_files.insert(path);
-            refresh_editor_tabs(&window, &workspace);
-        });
-    }
-
-    {
-        let window_weak = window.as_weak();
-        let workspace = Arc::clone(&workspace);
-        window.on_close_tab(move |path| {
-            let Some(window) = window_weak.upgrade() else {
-                return;
-            };
-            let mut workspace = match workspace.lock() {
-                Ok(workspace) => workspace,
-                Err(error) => {
-                    eprintln!("Could not close editor tab: {error}");
-                    window.set_status("Could not close tab: internal state error".into());
-                    return;
-                }
-            };
-            if workspace.dirty_files.contains(path.as_str()) {
-                window.set_status("Save this file before closing its tab".into());
-                return;
-            }
-            workspace
-                .open_files
-                .retain(|open_path| open_path != path.as_str());
-            workspace.buffers.remove(path.as_str());
-            let active_file = window.get_active_file();
-            if active_file == path {
-                if let Some(next_path) = workspace.open_files.last() {
-                    if let Some(contents) = workspace.buffers.get(next_path) {
-                        window.set_active_file(next_path.clone().into());
-                        window.set_editor_text(contents.clone().into());
-                    }
-                } else {
-                    window.set_active_file(SharedString::default());
-                    window.set_editor_text(SharedString::default());
-                }
-            }
-            refresh_editor_tabs(&window, &workspace);
-            window.set_status("Tab closed".into());
-        });
-    }
-
-    {
-        let window_weak = window.as_weak();
-        let workspace = Arc::clone(&workspace);
-        window.on_save_file(move |active_file, contents| {
-            let Some(window) = window_weak.upgrade() else {
-                return;
-            };
-            let mut workspace = match workspace.lock() {
-                Ok(workspace) => workspace,
-                Err(error) => {
-                    eprintln!("Could not save workspace file: {error}");
-                    window.set_status("Could not save file: internal state error".into());
-                    return;
-                }
-            };
-            let requested_path = workspace.root.join(active_file.as_str());
-            match fs::canonicalize(&requested_path) {
-                Ok(path) if is_within_workspace(&workspace.root, &path) && path.is_file() => {
-                    match fs::write(&path, contents.as_bytes()) {
-                        Ok(()) => {
-                            workspace
-                                .buffers
-                                .insert(active_file.to_string(), contents.to_string());
-                            workspace.dirty_files.remove(active_file.as_str());
-                            refresh_editor_tabs(&window, &workspace);
-                            window.set_status("File saved".into());
-                        }
-                        Err(error) => {
-                            eprintln!("Could not save {}: {error}", path.display());
-                            window.set_status(format!("Could not save file: {error}").into());
-                        }
-                    }
-                }
-                Ok(_) => {
-                    window.set_status("Save path is outside the workspace or not a file".into())
-                }
-                Err(error) => {
-                    eprintln!("Could not resolve {}: {error}", requested_path.display());
-                    window.set_status(format!("Could not save file: {error}").into());
-                }
-            }
-        });
-    }
-
-    {
-        let window_weak = window.as_weak();
-        let request_id = Arc::clone(&request_id);
-        let active_cancel = Arc::clone(&active_cancel);
-        window.on_send_message(move |prompt| {
-            let prompt = prompt.to_string();
-            if prompt.trim().is_empty() {
-                return;
-            }
-            let transcript = if let Some(window) = window_weak.upgrade() {
-                if window.get_busy() {
-                    return;
-                }
-                let transcript = format!(
-                    "{}You: {}\n\nAssistant: ",
-                    window.get_transcript(),
-                    prompt.trim()
-                );
-                window.set_transcript(transcript.clone().into());
-                window.set_prompt(SharedString::default());
-                window.set_response(SharedString::default());
-                window.set_busy(true);
-                window.set_status("Generating...".into());
-                transcript
-            } else {
-                return;
-            };
-
-            let current_id = request_id.fetch_add(1, Ordering::SeqCst) + 1;
-            let cancellation = CancellationToken::default();
-            match active_cancel.lock() {
-                Ok(mut active) => *active = Some(cancellation.clone()),
-                Err(error) => {
-                    eprintln!("Could not store active chat cancellation token: {error}");
-                    request_id.fetch_add(1, Ordering::SeqCst);
-                    if let Some(window) = window_weak.upgrade() {
-                        window.set_busy(false);
-                        window.set_transcript(
-                            format!("{transcript}[Error: internal state]\n\n").into(),
-                        );
-                        window.set_status("Chat unavailable: internal state error".into());
-                    }
-                    return;
-                }
-            }
-
-            let request_id = Arc::clone(&request_id);
-            let active_cancel = Arc::clone(&active_cancel);
-            let window_weak = window_weak.clone();
-            std::thread::spawn(move || {
-                let mut response = String::new();
-                let result = TestProvider::new(Duration::from_millis(55)).stream(
-                    &prompt,
-                    &cancellation,
-                    |chunk| {
-                        response.push_str(chunk);
-                        let response_update = SharedString::from(response.as_str());
-                        let request_id = Arc::clone(&request_id);
-                        let window_weak = window_weak.clone();
-                        if let Err(error) = slint::invoke_from_event_loop(move || {
-                            if request_id.load(Ordering::SeqCst) == current_id {
-                                if let Some(window) = window_weak.upgrade() {
-                                    window.set_response(response_update);
-                                }
-                            }
-                        }) {
-                            eprintln!("Could not update chat response: {error}");
-                        }
-                    },
-                );
-
-                let request_id = Arc::clone(&request_id);
-                let active_cancel = Arc::clone(&active_cancel);
-                let window_weak = window_weak.clone();
-                let transcript = transcript.clone();
-                let final_response = response;
-                if let Err(error) = slint::invoke_from_event_loop(move || {
-                    if request_id.load(Ordering::SeqCst) != current_id {
-                        return;
-                    }
-                    if let Some(window) = window_weak.upgrade() {
-                        match result {
-                            Ok(()) => {
-                                window.set_transcript(
-                                    format!("{transcript}{final_response}\n\n").into(),
-                                );
-                                window.set_status("Ready".into());
-                            }
-                            Err(ChatError::Cancelled) => {
-                                window
-                                    .set_transcript(format!("{transcript}[Cancelled]\n\n").into());
-                                window.set_status("Cancelled".into());
-                            }
-                            Err(ChatError::TestFailure) => {
-                                window.set_transcript(
-                                    format!("{transcript}[Error: test_failure]\n\n").into(),
-                                );
-                                window.set_status("Error: test_failure".into());
-                            }
-                        }
-                        window.set_response(SharedString::default());
-                        window.set_busy(false);
-                    }
-                    match active_cancel.lock() {
-                        Ok(mut active) => *active = None,
-                        Err(error) => {
-                            eprintln!("Could not clear active chat cancellation token: {error}");
-                            if let Some(window) = window_weak.upgrade() {
-                                window.set_status("Chat state cleanup failed".into());
-                            }
-                        }
-                    }
-                }) {
-                    eprintln!("Could not finish chat response: {error}");
-                }
-            });
-        });
-    }
-
-    {
-        let request_id = Arc::clone(&request_id);
-        let active_cancel = Arc::clone(&active_cancel);
-        let window_weak = window.as_weak();
-        window.on_cancel_message(move || match active_cancel.lock() {
-            Ok(mut active) => {
-                if let Some(token) = active.take() {
-                    token.cancel();
-                }
-                request_id.fetch_add(1, Ordering::SeqCst);
-                if let Some(window) = window_weak.upgrade() {
-                    window.set_transcript(
-                        format!("{}[Cancelled]\n\n", window.get_transcript()).into(),
-                    );
-                    window.set_busy(false);
-                    window.set_response(SharedString::default());
-                    window.set_status("Cancelled".into());
-                }
+            Ok(Saved::Conflict) => {
+                self.ask(window, Pending::Overwrite(index));
+                false
             }
             Err(error) => {
-                eprintln!("Could not cancel active chat request: {error}");
-                if let Some(window) = window_weak.upgrade() {
-                    window.set_status("Cancellation failed: internal state error".into());
+                self.error(window, &format!("Could not save: {error}"));
+                false
+            }
+        }
+    }
+
+    fn open(&self, window: &MainWindow, path: &str, cursor: usize) {
+        let result = self.workspace.borrow_mut().open(path);
+        match result {
+            Ok(()) => {
+                self.show_active(window, cursor);
+                self.info(window, &format!("Editing {path}"));
+            }
+            Err(error) => self.error(window, &format!("Could not open {path}: {error}")),
+        }
+    }
+
+    fn close(&self, window: &MainWindow, index: usize) {
+        self.workspace.borrow_mut().close(index);
+        self.show_active(window, 0);
+    }
+
+    /// Returns true when it is safe to quit now.
+    fn can_quit(&self, window: &MainWindow) -> bool {
+        if !self.workspace.borrow().has_unsaved() {
+            return true;
+        }
+        self.ask(window, Pending::Quit);
+        false
+    }
+
+    fn answer(&self, window: &MainWindow, choice: i32) {
+        window.set_confirm_text(SharedString::default());
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        match (pending, choice) {
+            (Pending::Close(index), 0) => {
+                if self.save(window, index, false) {
+                    self.close(window, index);
                 }
+            }
+            (Pending::Close(index), 1) => self.close(window, index),
+            (Pending::Overwrite(index), 0) => {
+                self.save(window, index, true);
+            }
+            (Pending::Overwrite(index), 1) => {
+                let path = self
+                    .workspace
+                    .borrow()
+                    .docs
+                    .get(index)
+                    .map(|d| d.path.clone());
+                self.workspace.borrow_mut().close(index);
+                self.show_active(window, 0);
+                if let Some(path) = path
+                    && self.workspace.borrow().root.join(&path).exists()
+                {
+                    self.open(window, &path, 0);
+                }
+            }
+            (Pending::Quit, 0) => {
+                let count = self.workspace.borrow().docs.len();
+                for index in 0..count {
+                    let dirty = self.workspace.borrow().docs[index].dirty();
+                    if dirty && !self.save(window, index, false) {
+                        return;
+                    }
+                }
+                let _ = slint::quit_event_loop();
+            }
+            (Pending::Quit, 1) => {
+                let _ = slint::quit_event_loop();
+            }
+            _ => {}
+        }
+    }
+
+    fn set_reply(&self, text: Option<&str>, note: Option<&str>) {
+        let last = self.messages.row_count().wrapping_sub(1);
+        if let Some(mut message) = self.messages.row_data(last) {
+            if let Some(text) = text {
+                message.text = text.into();
+            }
+            if let Some(note) = note {
+                message.note = note.into();
+            }
+            self.messages.set_row_data(last, message);
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::current_dir().and_then(std::fs::canonicalize)?;
+    let window = MainWindow::new()?;
+    let app = Rc::new(App {
+        workspace: RefCell::new(Workspace::new(root)),
+        pending: Cell::new(None),
+        messages: Rc::default(),
+        log: Rc::default(),
+        problems: Rc::default(),
+    });
+    window.set_messages(app.messages.clone().into());
+    window.set_output(app.log.clone().into());
+    window.set_problems(app.problems.clone().into());
+    app.refresh_tree(&window);
+    app.info(&window, "Ready");
+
+    macro_rules! on {
+        ($setter:ident, |$app:ident, $window:ident $(, $arg:ident)*| $body:block) => {{
+            let $app = Rc::clone(&app);
+            let weak = window.as_weak();
+            window.$setter(move |$($arg),*| {
+                if let Some($window) = weak.upgrade() $body
+            });
+        }};
+    }
+
+    on!(on_toggle_directory, |app, window, path| {
+        let result = app.workspace.borrow_mut().toggle(&path);
+        match result {
+            Ok(()) => app.refresh_tree(&window),
+            Err(error) => app.error(&window, &format!("Could not open folder: {error}")),
+        }
+    });
+    on!(on_refresh, |app, window| {
+        app.refresh_tree(&window);
+        app.info(&window, "Explorer refreshed");
+    });
+    on!(on_open_entry, |app, window, path| {
+        app.open(&window, &path, 0);
+    });
+    on!(on_open_hit, |app, window, path, offset| {
+        app.open(&window, &path, offset.max(0) as usize);
+    });
+    on!(on_search, |app, window, query| {
+        let hits: Vec<SearchHit> = app
+            .workspace
+            .borrow()
+            .search(&query)
+            .into_iter()
+            .map(|hit| SearchHit {
+                label: if hit.line == 0 {
+                    hit.path.clone().into()
+                } else {
+                    format!("{}:{}", hit.path, hit.line).into()
+                },
+                path: hit.path.into(),
+                offset: hit.offset as i32,
+                preview: hit.preview.into(),
+            })
+            .collect();
+        app.info(&window, &format!("{} search results", hits.len()));
+        window.set_hits(ModelRc::new(VecModel::from(hits)));
+    });
+    on!(on_editor_changed, |app, window, text| {
+        let was_dirty = app.workspace.borrow().active_doc().map(|doc| doc.dirty());
+        app.workspace.borrow_mut().edit(&text);
+        window.set_editor_text(text);
+        // Rebuild the tabs only when the unsaved marker changes.
+        if was_dirty != app.workspace.borrow().active_doc().map(|doc| doc.dirty()) {
+            app.refresh_tabs(&window);
+        }
+    });
+    on!(on_save_file, |app, window| {
+        let active = app.workspace.borrow().active;
+        if let Some(index) = active {
+            app.save(&window, index, false);
+        }
+    });
+    on!(on_close_tab, |app, window, path| {
+        // An empty path means "the active tab" (menu and Ctrl+W).
+        let found = {
+            let workspace = app.workspace.borrow();
+            let index = if path.is_empty() {
+                workspace.active
+            } else {
+                workspace
+                    .docs
+                    .iter()
+                    .position(|doc| doc.path == path.as_str())
+            };
+            index.map(|index| (index, workspace.docs[index].dirty()))
+        };
+        match found {
+            Some((index, true)) => app.ask(&window, Pending::Close(index)),
+            Some((index, false)) => app.close(&window, index),
+            None => {}
+        }
+    });
+    on!(on_confirm, |app, window, choice| {
+        app.answer(&window, choice);
+    });
+    on!(on_quit, |app, window| {
+        if app.can_quit(&window) {
+            let _ = slint::quit_event_loop();
+        }
+    });
+
+    {
+        let app = Rc::clone(&app);
+        let weak = window.as_weak();
+        window
+            .window()
+            .on_close_requested(move || match weak.upgrade() {
+                Some(window) if !app.can_quit(&window) => CloseRequestResponse::KeepWindowShown,
+                _ => CloseRequestResponse::HideWindow,
+            });
+    }
+
+    // Every new, cancelled or cleared request bumps this; stale worker updates are dropped.
+    let generation = Arc::new(AtomicU64::new(0));
+    let cancel = Rc::new(RefCell::new(None::<CancellationToken>));
+    let stop = {
+        let generation = Arc::clone(&generation);
+        let cancel = Rc::clone(&cancel);
+        move || {
+            generation.fetch_add(1, Ordering::SeqCst);
+            if let Some(token) = cancel.borrow_mut().take() {
+                token.cancel();
+            }
+        }
+    };
+    {
+        let stop = stop.clone();
+        on!(on_cancel_message, |app, window| {
+            if window.get_busy() {
+                stop();
+                app.set_reply(None, Some("Cancelled"));
+                window.set_busy(false);
+                app.info(&window, "Reply cancelled");
             }
         });
     }
+    on!(on_new_chat, |app, window| {
+        stop();
+        app.messages.set_vec(Vec::new());
+        window.set_busy(false);
+        app.info(&window, "New chat");
+    });
 
-    window.run()
-}
+    // The worker thread cannot hold the `Rc` app, so it reaches it through a callback.
+    on!(on_reply, |app, window, text, note, done| {
+        app.set_reply(Some(&text), Some(&note));
+        if done {
+            window.set_busy(false);
+            if note.is_empty() {
+                app.info(&window, "Reply complete");
+            } else {
+                app.error(&window, &note);
+            }
+        }
+    });
 
-#[cfg(test)]
-mod tests {
-    use super::{file_kind, workspace_entries};
-    use std::{collections::HashSet, fs, time::SystemTime};
+    {
+        let app = Rc::clone(&app);
+        let weak = window.as_weak();
+        window.on_send_message(move |prompt| {
+            let Some(window) = weak.upgrade() else {
+                return;
+            };
+            let prompt = prompt.trim().to_string();
+            if prompt.is_empty() || window.get_busy() {
+                return;
+            }
+            app.messages.push(ChatMessage {
+                from_user: true,
+                text: prompt.as_str().into(),
+                note: SharedString::default(),
+            });
+            app.messages.push(ChatMessage::default());
+            window.set_prompt(SharedString::default());
+            window.set_busy(true);
+            app.info(&window, "Generating...");
 
-    #[test]
-    fn maps_common_workspace_files_to_their_icon_kinds() {
-        assert_eq!(file_kind("src/main.rs"), "rust");
-        assert_eq!(file_kind("ui/app.slint"), "slint");
-        assert_eq!(file_kind("README.md"), "markdown");
-        assert_eq!(file_kind("Cargo.toml"), "toml");
-        assert_eq!(file_kind("Cargo.lock"), "lock");
-        assert_eq!(file_kind("settings.json"), "json");
-        assert_eq!(file_kind("doctor.ps1"), "powershell");
-        assert_eq!(file_kind("unknown.data"), "file");
+            let current = generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let token = CancellationToken::default();
+            *cancel.borrow_mut() = Some(token.clone());
+            let generation = Arc::clone(&generation);
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let send = |text: String, note: &'static str, done: bool| {
+                    let generation = Arc::clone(&generation);
+                    let result = weak.upgrade_in_event_loop(move |window| {
+                        if generation.load(Ordering::SeqCst) == current {
+                            window.invoke_reply(text.into(), note.into(), done);
+                        }
+                    });
+                    if let Err(error) = result {
+                        eprintln!("Could not update chat response: {error}");
+                    }
+                };
+                let mut response = String::new();
+                let result =
+                    TestProvider::new(Duration::from_millis(55)).stream(&prompt, &token, |chunk| {
+                        response.push_str(chunk);
+                        send(response.clone(), "", false);
+                    });
+                let note = match result {
+                    Ok(()) => "",
+                    Err(ChatError::Cancelled) => "Cancelled",
+                    Err(ChatError::TestFailure) => "Error: test_failure",
+                };
+                send(response, note, true);
+            });
+        });
     }
 
-    #[test]
-    fn workspace_tree_only_shows_children_of_expanded_folders() {
-        let unique = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("rewscode-tree-{}-{unique}", std::process::id()));
-        fs::create_dir_all(root.join("src/nested")).unwrap();
-        fs::write(root.join("Cargo.toml"), "").unwrap();
-        fs::write(root.join("src/main.rs"), "").unwrap();
-        fs::write(root.join("src/nested/readme.md"), "").unwrap();
-
-        let expanded_root = HashSet::from([String::new()]);
-        let collapsed = workspace_entries(&root, &expanded_root).unwrap();
-        let collapsed_paths: Vec<_> = collapsed
-            .iter()
-            .map(|entry| entry.path.to_string())
-            .collect();
-        assert_eq!(collapsed_paths, ["", "src", "Cargo.toml"]);
-        assert!(collapsed[1].has_children);
-        assert!(!collapsed[1].expanded);
-
-        let expanded_src = HashSet::from([String::new(), "src".to_string()]);
-        let expanded = workspace_entries(&root, &expanded_src).unwrap();
-        let nested = expanded
-            .iter()
-            .find(|entry| entry.name == "nested")
-            .unwrap();
-        assert_eq!(nested.depth, 2);
-        assert!(nested.has_children);
-        assert!(!expanded.iter().any(|entry| entry.name == "readme.md"));
-
-        fs::remove_dir_all(root).unwrap();
-    }
+    window.run()?;
+    Ok(())
 }

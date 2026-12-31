@@ -19,7 +19,9 @@ count toward these exits.
 - **0:** Root Cargo project and Slint UI exist. Windows build passes; interactive testing remains.
 - **1:** The explorer shows an expandable launch-directory tree with file-type icons. Text files can
   be opened, edited, saved, and switched between editor tabs; lower panel tabs switch their views.
-  Workspace selection and native interactive testing remain.
+  Saving warns before overwriting outside changes, closing warns about unsaved files, and name and
+  content search works. Checked in a Linux virtual display; Windows interactive testing and workspace
+  selection remain.
 - **2:** Rust unit tests cover deterministic streaming, cancellation and provider errors. UI callback
   and native-window behavior still need verification on a desktop target.
 
@@ -28,5 +30,5 @@ count toward these exits.
 1. Launch the Slint app on Windows and verify folder expand/collapse, icons, tab switching/closing,
    editor, and save behavior.
 2. Verify chat send, progressive response updates, cancellation, and visible provider errors.
-3. Add a workspace picker and search.
+3. Add a workspace picker.
 4. Keep the provider API independent from Slint before adding local inference.

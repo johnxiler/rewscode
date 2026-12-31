@@ -10,8 +10,8 @@ workspace file operations, chat state, provider work, cancellation, and errors.
 +--------------+--------------+
                | generated Rust API
 +--------------v--------------+
-| src/main.rs                 |
-| app state, event loop, tasks|
+| src/main.rs, workspace.rs   |
+| UI state, files and buffers |
 +--------------+--------------+
                | provider interface
 +--------------v--------------+
@@ -27,7 +27,8 @@ workspace file operations, chat state, provider work, cancellation, and errors.
 | `Cargo.toml` | Rust application manifest and pinned Slint dependencies |
 | `build.rs` | Compile the Slint interface at build time |
 | `ui/app.slint` | Desktop shell, file icons, explorer, editor tabs, panels, and chat controls |
-| `src/main.rs` | Slint event loop, workspace buffers and file operations, UI state, and provider task |
+| `src/main.rs` | Slint event loop, UI state, confirmations, and provider task |
+| `src/workspace.rs` | Editor buffers, file tree, save/conflict rules and search; no UI types |
 | `ui/icons/` | SVG folder and file glyphs used by the explorer and editor tabs |
 | `src/chat.rs` | Provider contract, deterministic test provider and cancellation |
 
@@ -38,7 +39,8 @@ incremental UI updates through Slint's event loop. A generation counter prevents
 an earlier or cancelled request from replacing current state. Workspace browsing starts in the
 process's current directory. The explorer renders a flattened tree and expands or collapses
 directories on demand. File reads and saves are limited to canonical paths inside that workspace.
-Open editor tabs keep in-memory buffers; dirty tabs must be saved before closing. External command
+Open editor tabs keep the text and the last known disk contents. A tab is dirty when they differ;
+closing or quitting then asks first, and saving asks before overwriting a file that changed on disk. External command
 execution and workspace selection are not implemented yet. The provider interface does not depend
 on Slint, so inference implementations can be tested independently.
 
